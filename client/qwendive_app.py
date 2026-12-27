@@ -1,12 +1,12 @@
-"""QwenDive (千跃) v1.0 — Full-Duplex Edge-Speech + Vision + UIA Desktop Co-Pilot powered by Qwen4-35B.
+"""QwenDive (千跃) v1.0 — Full-Duplex Edge-Speech + Vision + UIA Desktop Co-Pilot.
 
 All 6 Architectural Pillars Integrated:
   [P0.1] On-Device Streaming SenseVoice-Small int8 + Silero VAD v5 (~20-45 ms CPU, 0 KB/s voice WAN, native AED/SER!)
-  [P0.2] Zero-LLM Local Everyday Shortcuts (<20 ms local OS actions without touching WAN/35B)
+  [P0.2] Zero-LLM Local Everyday Shortcuts
   [P1.1] 5-Second Personal Voiceprint Lock (CAM++ 3D-Speaker ONNX, ~15 ms CPU, blocks strangers/TV/roommates!)
   [P1.2] Vision + Windows Native UI Automation (UIA) Control Tree Fusion (exact clickable coordinates!)
   [P2.1] Fast Mode vs Planning Mode + Non-Blocking Background Sub-Tasks (safe local Shell/CLI!)
-  [P2.2] Bidirectional User-and-Agent Screen Draw Mode (Alt+D draw red ink -> composite onto frame -> Qwen4!)
+  [P2.2] Bidirectional User-and-Agent Screen Draw Mode (Alt+D draw red ink -> composite onto frame)
   [P2.3] Persistent Local SQLite Episodic Computer Memory (~/.qwendive/memory.db, time-range & keyword recall!)
   + Privacy-First Tray Standby Default (OS mic handle CLOSED & ffmpeg OFF until woken) + Zero-Drift 1:1 Skydive UI!
 """
@@ -34,6 +34,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 import numpy as np
 import sounddevice as sd
@@ -1029,6 +1030,19 @@ def _find_ffmpeg() -> str | None:
 
 
 # ---- QwenDive Core Edge-Speech + Dual-Channel H.264 + UIA + Memory + Subtask Worker ----
+def _gateway_options(url: str) -> dict[str, Any]:
+    endpoint = urlsplit(url)
+    if endpoint.scheme == "ws" and endpoint.hostname in ("127.0.0.1", "::1"):
+        # Keep the local screen and control streams off system proxies.
+        return {"proxy": None}
+    if endpoint.scheme != "wss":
+        raise ValueError("Use wss:// for remote gateways or ws://127.0.0.1 for a local gateway.")
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    return {"ssl": ssl_ctx}
+
+
 class QwenDiveWorker(QtCore.QObject):
     sig_state = QtCore.pyqtSignal(str, str)
     sig_caption = QtCore.pyqtSignal(str)
@@ -1045,10 +1059,11 @@ class QwenDiveWorker(QtCore.QObject):
 
     def __init__(self, server_wss: str, token: str, overlay: QwenDiveOverlay):
         super().__init__()
-        self.server_wss = server_wss
-        self.token = token
+        self.gateway_options = _gateway_options(server_wss)
         self.overlay = overlay
-        self.session_id = "qd-" + uuid.uuid4().hex[:10]
+        query = urlencode({"session": "qd-" + uuid.uuid4().hex[:10], "token": token})
+        self.control_url = f"{server_wss.rstrip('/')}?{query}"
+        self.video_url = self.control_url.replace("/ws/skydive-native", "/ws/skydive-video")
         self.out_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=150)
         self.abort_ev = threading.Event()
         self.session_active = threading.Event()  # DEFAULT OFF (Privacy Tray Standby!)
@@ -1228,7 +1243,7 @@ class QwenDiveWorker(QtCore.QObject):
           1. Adaptive 3-Zone CAM++ Voiceprint (~50 ms) -> blocks clear strangers/TV, never rigidly locks out owner!
           2. Local SenseVoice-Small int8 -> ASR + AED (BGM/Laughter/Cough filter)
           3. Local Zero-LLM Everyday Shortcuts (<20 ms) -> instant OS execution + confirms owner voiceprint!
-          4. Otherwise sends ~150-byte UTF-8 JSON with `utt_id` to `01` Qwen4-35B (queued seamlessly if busy!).
+          4. Otherwise sends the transcript and context to the gateway.
         """
         et = self.edge_asr.transcribe_and_verify(audio_f32, 16000, is_partial=False)
         txt = et.text.strip()
@@ -1292,7 +1307,7 @@ class QwenDiveWorker(QtCore.QObject):
             strokes = self.overlay.get_and_clear_user_strokes()
             b64_ink, _im = capture_frame_with_user_ink(strokes)
             payload["draw_overlay_b64"] = b64_ink
-            self.sig_log.emit(f"✏️ 已叠加 {len(strokes)} 笔手绘红圈并发送至 Qwen4-35B")
+            self.sig_log.emit(f"✏️ 已在截图上叠加 {len(strokes)} 笔手绘标记")
 
         self.enqueue(payload)
 
@@ -1418,11 +1433,6 @@ class QwenDiveWorker(QtCore.QObject):
     async def _ws_video_channel(self) -> None:
         """Dedicated Parallel Full-HD 1920x1080 AUD H.264 + Windows UIA Channel (Active ONLY when woken!)."""
         self._video_loop = asyncio.get_running_loop()
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
-        video_wss = self.server_wss.replace("/ws/skydive-native", "/ws/skydive-video")
-        url = f"{video_wss.rstrip('/')}?session={self.session_id}&token={self.token}"
         ff_bin = _find_ffmpeg()
         AUD = b"\x00\x00\x00\x01\x09"
 
@@ -1432,7 +1442,9 @@ class QwenDiveWorker(QtCore.QObject):
                 continue
             proc = None
             try:
-                async with websockets.connect(url, ssl=ssl_ctx, max_size=16 * 1024 * 1024, ping_interval=20, compression=None) as vws:
+                async with websockets.connect(
+                    self.video_url, **self.gateway_options, max_size=16 * 1024 * 1024, ping_interval=20, compression=None
+                ) as vws:
                     self._video_ws = vws
 
                     async def _ctx_pump():
@@ -1505,10 +1517,6 @@ class QwenDiveWorker(QtCore.QObject):
 
     async def _ws_main(self) -> None:
         self._main_loop = asyncio.get_running_loop()
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
-        url = f"{self.server_wss.rstrip('/')}?session={self.session_id}&token={self.token}"
 
         while not self._stop_all:
             if not self.session_active.is_set():
@@ -1516,8 +1524,8 @@ class QwenDiveWorker(QtCore.QObject):
                 continue
             try:
                 async with websockets.connect(
-                    url,
-                    ssl=ssl_ctx,
+                    self.control_url,
+                    **self.gateway_options,
                     max_size=16 * 1024 * 1024,
                     ping_interval=20,
                     compression=None,
@@ -1543,7 +1551,7 @@ class QwenDiveWorker(QtCore.QObject):
                             mtype = msg.get("type", "")
                             if mtype == "ready":
                                 self.sig_state.emit("listening", "聆听中")
-                                self.sig_log.emit("已连接 QwenDive 云端大脑 (2-GPU Qwen4-35B-A3B-FP8)")
+                                self.sig_log.emit(f"已连接 QwenDive 网关，模型 {msg.get('vlm_model', '未知')}")
                             elif mtype == "state":
                                 self.sig_state.emit(msg.get("state", "listening"), msg.get("caption", "聆听中"))
                             elif mtype == "transcript_final":
@@ -1934,7 +1942,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
             self.tray.setToolTip("QwenDive (千跃) · 语音操控中 (左键点击休眠关麦)")
             self._tray_wake_act.setText("💤 休眠回托盘 (关闭麦克风与录屏)")
             self.console.set_active_ui(True)
-            self.console.append_log("已唤醒 QwenDive：端侧 SenseVoice + 2-GPU Qwen4 大脑就绪。")
+            self.console.append_log("已唤醒 QwenDive，正在连接网关。")
         else:
             self.overlay.set_draw_mode(False)
             self.worker.set_active(False)
@@ -2151,7 +2159,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="QwenDive (千跃) — Full-Duplex Edge-Speech + Qwen4 Desktop Co-Pilot")
+    ap = argparse.ArgumentParser(description="QwenDive (千跃) — Full-Duplex Edge-Speech + Vision Desktop Co-Pilot")
     ap.add_argument(
         "--server",
         default=os.environ.get("QWENDIVE_SERVER", "wss://127.0.0.1:8151/ws/skydive-native"),

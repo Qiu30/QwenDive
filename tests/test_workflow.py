@@ -1,4 +1,5 @@
-"""Regression tests for desktop configuration, dispatch and approvals."""
+"""Regression tests for desktop configuration, planning, dispatch and approvals."""
+import json
 import os
 import sys
 import unittest
@@ -7,6 +8,50 @@ from unittest.mock import patch
 
 from client.config import ROOT, resolve_models_dir
 from server.approval import contains_sensitive_command, voice_decision
+from server.gateway import _model_client, _parse_flash_step
+
+
+class MagpieTests(unittest.IsolatedAsyncioTestCase):
+    @patch("server.gateway.LAPTOP_AGENT_TOKEN", "test-gateway-token")
+    async def test_magpie_uses_its_own_route_and_never_inherits_the_provider_key(self):
+        settings = {
+            "QWENDIVE_MAGPIE_URL": "http://127.0.0.1:23425/v1/",
+            "QWENDIVE_MAGPIE_MODEL": "local/flash",
+            "QWENDIVE_VLLM_URL": "https://api.deepseek.com",
+            "DEEPSEEK_API_KEY": "test-upstream-only",
+        }
+        for key in ("", "test-local-only"):
+            with self.subTest(authenticated=bool(key)), patch.dict(os.environ, settings, MAGPIE_API_KEY=key):
+                client, model, _ = _model_client()
+                async with client:
+                    self.assertEqual(model, "local/flash")
+                    for path in ("models", "chat/completions"):
+                        request = client.build_request("GET" if path == "models" else "POST", path)
+                        self.assertEqual(str(request.url), "http://127.0.0.1:23425/v1/" + path)
+                        self.assertEqual(request.headers.get("Authorization"), f"Bearer {key}" if key else None)
+
+
+class FlashPlanTests(unittest.TestCase):
+    def test_rejects_whole_batch_when_one_action_is_invalid(self):
+        first = {"act": "focus_window", "app": "notepad"}
+        for bad in (
+            {"act": "click", "x": 350},
+            {"act": "double_click", "x": 1100, "y": 200},
+            {"act": "type", "text": "hello", "click_first": True},
+            {"act": "bg_subtask", "cmd": " "},
+            {"act": "unknown"},
+        ):
+            with self.subTest(action=bad):
+                step = dict(addressed=True, done=True, sensitive=False, speak="", actions=[first, bad])
+                self.assertIsNone(_parse_flash_step(json.dumps(step)))
+
+    def test_preserves_approval_flag_and_allows_typing_into_focused_field(self):
+        action = {"act": "type", "text": "你好", "click_first": False}
+        step = dict(addressed=True, done=True, sensitive=True, speak="", actions=[action])
+        self.assertEqual(_parse_flash_step(json.dumps(step)), step)
+        for change in ({"sensitive": "false"}, {"addressed": False}):
+            with self.subTest(change=change):
+                self.assertIsNone(_parse_flash_step(json.dumps(step | change)))
 
 
 class ApprovalTests(unittest.TestCase):

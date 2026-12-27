@@ -1,10 +1,10 @@
-"""QwenDive-Gateway v5.0 — Ultra-Lean 0-GPU Full-Duplex Desktop Co-Pilot Gateway (`:8151` HTTPS/WSS).
+"""QwenDive-Gateway v5.0 — CPU gateway for the Windows desktop copilot.
 
 Core Capabilities:
-  1. Single NAT Port (`8151/TCP`) Dual-WSS Transport:
+  1. Single port with two WebSocket channels:
        - `/ws/skydive-native`: Full-duplex control, edge ASR transcripts, UIA trees, episodic memory & actions
        - `/ws/skydive-video` : Dedicated parallel 1080p H.264 AUD stream (zero head-of-line blocking)
-  2. Native vLLM XGrammar `json_schema` decoding with `enable_thinking: False` -> 100% valid JSON
+  2. DeepSeek Flash JSON output or vLLM structured decoding
   3. StructAgent / Agent-S2 Causal State Ledger (`plan / completed / next_step`) + Post-Action Fresh Frame Sync
   4. Anti-Fake-Explain Guard + Live Mid-Flight Steering (`live_steering`) vs Chained Task Queuing (`turn_queue`)
   5. 0 MiB GPU footprint in default CPU-gateway mode (`QWENDIVE_CPU_GATEWAY=1`) when ASR/VAD/CAM++ run on laptop edge.
@@ -15,6 +15,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import re
 import struct
@@ -27,9 +28,10 @@ import av
 import httpx
 import numpy as np
 from PIL import Image
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from jsonschema import Draft202012Validator
 
 if __package__:
     from .approval import contains_sensitive_command, voice_decision
@@ -52,8 +54,7 @@ else:
         is_in_call_app,
     )
 
-SYSTEM2_VLLM_URL = os.environ.get("QWENDIVE_VLLM_URL", "http://127.0.0.1:8145/v1").rstrip("/")
-SYSTEM2_MODEL = os.environ.get("QWENDIVE_VLLM_MODEL", "Qwen4-35B-A3B-FP8")
+logger = logging.getLogger(__name__)
 LAPTOP_AGENT_TOKEN = os.environ.get("QWENDIVE_TOKEN", os.environ.get("SKYDIVE_AGENT_TOKEN", "qwendive-dev-token"))
 
 app = FastAPI(title="QwenDive-Gateway", version="5.0.0")
@@ -62,7 +63,37 @@ CPU_GATEWAY_ONLY = os.environ.get("QWENDIVE_CPU_GATEWAY", "1") == "1"
 
 _asr: SenseVoiceASR | None = None
 _tts: DualStreamingTTS | None = None
-_http = httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=5.0))
+
+
+def _model_client() -> tuple[httpx.AsyncClient, str, bool]:
+    magpie = os.environ.get("QWENDIVE_MAGPIE_URL", "").strip()
+    if magpie:
+        url = magpie
+        model = os.environ.get("QWENDIVE_MAGPIE_MODEL", "deepseek/deepseek-flash")
+        key = os.environ.get("MAGPIE_API_KEY", "").strip()
+        use_deepseek = True
+    else:
+        url = os.environ.get("QWENDIVE_VLLM_URL", "http://127.0.0.1:8145/v1").rstrip("/")
+        use_deepseek = url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
+        model = os.environ.get("QWENDIVE_VLLM_MODEL", "deepseek-flash" if use_deepseek else "Qwen4-35B-A3B-FP8")
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip() if use_deepseek else ""
+        if use_deepseek and not key:
+            raise ValueError("Set DEEPSEEK_API_KEY before starting the DeepSeek gateway.")
+    if use_deepseek and LAPTOP_AGENT_TOKEN in ("", "qwendive-dev-token", "change-me-to-a-strong-token"):
+        raise ValueError("Set a private QWENDIVE_TOKEN for the client and gateway.")
+    client = httpx.AsyncClient(
+        base_url=url,
+        headers={"Authorization": f"Bearer {key}"} if key else {},
+        trust_env=not magpie,
+        timeout=httpx.Timeout(45.0, connect=5.0),
+    )
+    return client, model, use_deepseek
+
+
+_http, SYSTEM2_MODEL, USE_DEEPSEEK = _model_client()
+_model_options: dict[str, Any] = {"model": SYSTEM2_MODEL, "reasoning_effort": "none"}
+if not USE_DEEPSEEK:
+    _model_options["chat_template_kwargs"] = {"enable_thinking": False}
 _native_sessions: dict[str, "NativeSkydiveSession"] = {}
 
 # Precomputed G.711 u-law -> int16 PCM lookup table (zero-dependency 0.1ms decode for 3x smaller voice!)
@@ -121,8 +152,6 @@ class H264LiveDecoder:
 def _ensure_voice_models() -> tuple[SenseVoiceASR | None, DualStreamingTTS | None]:
     global _asr, _tts
     if CPU_GATEWAY_ONLY:
-        # QwenDive v5.0 Lean 2-GPU Architecture: ASR + VAD + Voiceprint run on laptop edge (~20 ms)!
-        # Gateway uses 0 MiB GPU so ONLY GPU 6+7 (Qwen4-35B-A3B-FP8) are occupied!
         return None, None
     if _asr is None:
         _asr = SenseVoiceASR()
@@ -134,6 +163,7 @@ def _ensure_voice_models() -> tuple[SenseVoiceASR | None, DualStreamingTTS | Non
 @app.on_event("startup")
 async def on_startup() -> None:
     await asyncio.to_thread(_ensure_voice_models)
+    print(f"[QwenDive] Gateway configured for {SYSTEM2_MODEL} (cpu_gateway={CPU_GATEWAY_ONLY})", flush=True)
 
 
 @app.on_event("shutdown")
@@ -176,11 +206,21 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
-# Keep schema decoding and shorthand normalization in sync.
-ACTION_TYPES = [
-    "focus_window", "open_app", "click", "double_click", "right_click", "type",
-    "hotkey", "scroll", "wait", "annotate", "callout", "bg_subtask", "recall_memory",
-]
+ACTION_FIELDS = {
+    "focus_window": ("app",),
+    "open_app": ("app",),
+    "click": ("x", "y"),
+    "double_click": ("x", "y"),
+    "right_click": ("x", "y"),
+    "type": ("text",),
+    "hotkey": ("keys",),
+    "scroll": ("x", "y", "dy"),
+    "wait": ("ms",),
+    "annotate": ("x", "y"),
+    "callout": ("x", "y", "text"),
+    "bg_subtask": ("cmd",),
+    "recall_memory": (),
+}
 
 # Constrain the planner response to the desktop action schema.
 QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
@@ -203,17 +243,17 @@ QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "act": {
                         "type": "string",
-                        "enum": ACTION_TYPES,
+                        "enum": list(ACTION_FIELDS),
                     },
                     "app": {"type": "string"},
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
+                    "x": {"type": "integer", "minimum": 0, "maximum": 1000},
+                    "y": {"type": "integer", "minimum": 0, "maximum": 1000},
                     "text": {"type": "string"},
                     "title": {"type": "string"},
                     "clear": {"type": "boolean"},
                     "press_enter": {"type": "boolean"},
                     "click_first": {"type": "boolean"},
-                    "keys": {"type": "array", "items": {"type": "string"}},
+                    "keys": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
                     "dy": {"type": "integer"},
                     "ms": {"type": "integer"},
                     "circle": {"type": "boolean"},
@@ -230,21 +270,49 @@ QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
     "required": ["addressed", "done", "sensitive", "speak", "actions"],
 }
 
-# Static prefix-cached system prompts (cached permanently in vLLM GPU HBM + XGrammar schema-enforced!)
+_step_validator = Draft202012Validator(QWENDIVE_STEP_SCHEMA)
+
+
+def _parse_flash_step(raw: str) -> dict[str, Any] | None:
+    """JSON mode has no schema enforcement. Reject a bad batch before dispatching any action."""
+    try:
+        step = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("Invalid Flash JSON at offset %d (length=%d)", exc.pos, len(raw))
+        return None
+    error = next(_step_validator.iter_errors(step), None)
+    if error:
+        logger.warning("Invalid Flash plan at %s (rule=%s)", error.json_path, error.validator)
+        return None
+    if not step["addressed"] and step["actions"]:
+        logger.warning("Rejected Flash plan with actions for an unaddressed utterance")
+        return None
+    for i, action in enumerate(step["actions"]):
+        act = action["act"]
+        for field in ACTION_FIELDS[act]:
+            if field not in action or (isinstance(action[field], str) and not action[field].strip()):
+                logger.warning("Invalid Flash action[%d] %s: missing %s", i, act, field)
+                return None
+        if act == "type" and action.get("click_first", True) and ("x" not in action or "y" not in action):
+            logger.warning("Invalid Flash action[%d]: type requires coordinates or click_first=false", i)
+            return None
+    return step
+
+
 # Combines StructAgent/Agent-S2 Causal State Ledger (`plan`/`completed`/`next_step`) + UIA + Callouts!
 _SKYDIVE_SYSTEM_BASE = (
     "You are QwenDive (千跃), an autonomous full-duplex Windows voice-and-screen co-pilot capable of BOTH instant actions and multi-step long-horizon tasks.\n"
     "FIRST decide whether the user is speaking TO YOU (addressed=true) OR talking to another person / on a call / muttering to themselves (addressed=false).\n"
-    "Follow the exact JSON schema strictly:\n"
+    "Output exactly one JSON object. Always include addressed, done, sensitive (booleans), speak (string), and actions (array).\n"
     '- If NOT addressed to you: {"addressed":false,"reason":"简短原因","done":true,"sensitive":false,"speak":"","actions":[]}\n'
-    '- If addressed to you: maintain a clear `plan` (2-4 concise milestones for multi-step goals), `completed` (finished milestones), `next_step` (what remains AFTER this step; "" ONLY when entire goal is visually complete!), `progress` (e.g. "1/3"), `done` (true ONLY when ALL milestones in `plan` are visually complete!), `sensitive`, `speak` (<=24字极简状态, empty "" during intermediate steps), and `actions`.\n'
+    '- If addressed to you: maintain `plan` and `completed` as arrays of strings (2-4 concise milestones for multi-step goals, and finished milestones respectively), `next_step` (what remains AFTER this step; "" ONLY when entire goal is visually complete!), `progress` (e.g. "1/3"), `done` (true ONLY when ALL milestones in `plan` are visually complete!), `sensitive`, `speak` (<=24字极简状态, empty "" during intermediate steps), and `actions`.\n'
     "Valid action objects (normalized coords 0..1000 — prefer exact UIA coordinates when matching UIA controls are listed!):\n"
     '  {"act":"focus_window","app":"Antigravity|msedge|Code|notepad|WeChat|...","label":"切换到已打开窗口"}\n'
     '  {"act":"open_app","app":"notepad|calc|msedge|chrome|explorer|cmd|powershell|settings|https://...","label":"打开应用或网页"}\n'
     '  {"act":"click","x":500,"y":500,"label":"点击"}\n'
     '  {"act":"double_click","x":500,"y":500,"label":"双击"}\n'
     '  {"act":"right_click","x":500,"y":500,"label":"右键"}\n'
-    '  {"act":"type","x":500,"y":500,"text":"内容","clear":false,"press_enter":false,"click_first":true,"label":"输入"}\n'
+    '  {"act":"type","x":500,"y":500,"text":"内容","clear":false,"press_enter":false,"click_first":true,"label":"输入"} (omit x,y only with click_first=false)\n'
     '  {"act":"hotkey","keys":["ctrl","c"],"label":"快捷键"}\n'
     '  {"act":"scroll","x":500,"y":500,"dy":-450,"label":"滚动"}\n'
     '  {"act":"wait","ms":500,"label":"等待加载"}\n'
@@ -297,7 +365,7 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
         if item.get("act"):
             out.append(item)
             continue
-        for k in ACTION_TYPES:
+        for k in ACTION_FIELDS:
             if k in item:
                 a = dict(item)
                 val = a.pop(k)
@@ -328,9 +396,9 @@ def _is_lazy_meta_text(text: str) -> bool:
 
 
 async def _generate_real_screen_explanation(frame_b64: str, user_text: str, fg: str) -> str:
-    """Guaranteed high-quality visual explanation directly grounded in the 1080p screen (ZERO fake meta-filler!)."""
+    """Ask for a plain-text explanation if the planner returned a placeholder."""
     payload = {
-        "model": SYSTEM2_MODEL,
+        **_model_options,
         "messages": [
             {
                 "role": "system",
@@ -350,16 +418,11 @@ async def _generate_real_screen_explanation(frame_b64: str, user_text: str, fg: 
         "temperature": 0.2,
         "max_tokens": 260,
         "stream": False,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": {"enable_thinking": False},
     }
-    try:
-        r = await _http.post(f"{SYSTEM2_VLLM_URL}/chat/completions", json=payload, timeout=18.0)
-        r.raise_for_status()
-        txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
-        return re.sub(r"[`*_#]+", "", txt)[:220]
-    except Exception:
-        return ""
+    r = await _http.post("chat/completions", json=payload, timeout=18.0)
+    r.raise_for_status()
+    txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
+    return re.sub(r"[`*_#]+", "", txt)[:220]
 
 
 async def _plan_skydive_windows_batch(
@@ -416,9 +479,8 @@ async def _plan_skydive_windows_batch(
         f"GOAL_UTTERANCE:{user_text}"
     )
 
-    # Both tracks use structured decoding. Planning gets a larger output budget.
     payload: dict[str, Any] = {
-        "model": SYSTEM2_MODEL,
+        **_model_options,
         "messages": [
             {"role": "system", "content": sys_prompt},
             {
@@ -432,51 +494,52 @@ async def _plan_skydive_windows_batch(
         "temperature": 0.1,
         "max_tokens": 580 if use_plan else 360,
         "stream": True,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": {"enable_thinking": False},
-        "response_format": {
+        "response_format": {"type": "json_object"} if USE_DEEPSEEK else {
             "type": "json_schema",
             "json_schema": {"name": "qwendive_step", "schema": QWENDIVE_STEP_SCHEMA},
         },
     }
     t0 = time.perf_counter()
     buf = ""
-    async with _http.stream("POST", f"{SYSTEM2_VLLM_URL}/chat/completions", json=payload) as resp:
+    parsed = None
+    async with _http.stream("POST", "chat/completions", json=payload) as resp:
         resp.raise_for_status()
         async for line in resp.aiter_lines():
-            if not line.startswith("data: "):
+            if not line.startswith("data:"):
                 continue
-            ds = line[6:].strip()
+            ds = line[5:].strip()
             if ds == "[DONE]":
+                if USE_DEEPSEEK:
+                    parsed = _parse_flash_step(buf)
                 break
-            try:
-                ch = json.loads(ds)
-                delta = ch["choices"][0]["delta"].get("content") or ""
-            except Exception:
+            ch = json.loads(ds)
+            if not ch.get("choices"):
                 continue
-            if delta:
-                buf += delta
+            choice = ch["choices"][0]
+            if choice.get("finish_reason") not in (None, "stop"):
+                logger.warning("Incomplete plan model=%s track=%s reason=%s", SYSTEM2_MODEL, track, choice["finish_reason"])
+                return None, (time.perf_counter() - t0) * 1000.0, track
+            buf += choice["delta"].get("content") or ""
+            if not USE_DEEPSEEK:
                 parsed = _extract_json_object(buf)
                 if parsed is not None:
                     parsed["actions"] = _normalize_actions(parsed.get("actions"))
-                    return parsed, (time.perf_counter() - t0) * 1000.0, track
-    parsed = _extract_json_object(buf)
-    if parsed is not None:
-        parsed["actions"] = _normalize_actions(parsed.get("actions"))
-    else:
-        print(f"[PARSE-WARN] track={track} raw_len={len(buf)} preview={buf[:200]!r}", flush=True)
+                    break
+    if parsed is None:
+        logger.warning("Rejected plan model=%s track=%s length=%d", SYSTEM2_MODEL, track, len(buf))
     return parsed, (time.perf_counter() - t0) * 1000.0, track
 
 
 @app.get("/api/health")
 @app.get("/api/skydive/health")
-async def api_health():
+async def api_health(request: Request):
     vlm_ok = False
     try:
-        r = await _http.get(f"{SYSTEM2_VLLM_URL}/models", timeout=2.0)
-        vlm_ok = r.status_code == 200
-    except Exception:
-        pass
+        r = await _http.get("models", timeout=5.0)
+        r.raise_for_status()
+        vlm_ok = any(model["id"] == SYSTEM2_MODEL for model in r.json()["data"])
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Model health check failed for %s (%s)", SYSTEM2_MODEL, type(exc).__name__)
 
     return JSONResponse(
         {
@@ -485,10 +548,10 @@ async def api_health():
             "version": "5.0.0",
             "gateway_gpu_usage": "0 MiB (CPU Gateway — Edge SenseVoice + CAM++ on Laptop)" if CPU_GATEWAY_ONLY else "server_voice_enabled",
             "asr_mode": "edge_sensevoice_int8 + cam++_voiceprint" if CPU_GATEWAY_ONLY else (_asr.backend_name if _asr else "initializing"),
-            "vlm_url": SYSTEM2_VLLM_URL,
+            "vlm_url": str(_http.base_url).rstrip("/"),
             "vlm_model": SYSTEM2_MODEL,
             "vlm_ok": vlm_ok,
-            "nat_port_required": "8151/TCP (HTTPS + WSS)",
+            "nat_port_required": f"{request.url.port or 443}/TCP (HTTPS + WSS)" if request.url.scheme == "https" else None,
         }
     )
 
@@ -575,7 +638,7 @@ class NativeSkydiveSession:
             self.vad.set_ai_speaking(False, tail_cooldown_s=0.1)
 
     def apply_binary_keyframe(self, payload: bytes) -> None:
-        """Apply raw binary Full-HD keyframe (0x01 + <HH w,h + JPEG bytes) — ZERO Base64!"""
+        """Apply a keyframe with a big-endian width and height followed by JPEG bytes."""
         if len(payload) < 5:
             return
         w, h = struct.unpack(">HH", payload[:4])
@@ -586,7 +649,6 @@ class NativeSkydiveSession:
         self.canvas_im = im
         self.canvas_ts = time.perf_counter()
         self.canvas_dirty = False
-        # Zero re-encode cost when sending keyframe directly to local 127.0.0.1 vLLM!
         self.latest_frame_b64 = base64.b64encode(img_bytes).decode("ascii")
         self.keyframes_rx += 1
         self.bytes_rx += len(payload)
@@ -658,7 +720,7 @@ class NativeSkydiveSession:
                 self.pending_frame_fut = None
 
     def get_canvas_b64(self) -> str:
-        """Return crisp Full-HD 1920x1080 JPEG base64 for loopback 127.0.0.1 vLLM (zero WAN overhead!)."""
+        """Reuse the JPEG until a video frame or patch changes the canvas."""
         if self.canvas_im is not None and (self.canvas_dirty or not self.latest_frame_b64):
             buf = io.BytesIO()
             self.canvas_im.save(buf, format="JPEG", quality=82)
@@ -1099,6 +1161,10 @@ class NativeSkydiveSession:
                     )
                 except asyncio.CancelledError:
                     return
+                except httpx.HTTPError as exc:
+                    reason = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                    logger.error("Model request failed turn=%d model=%s reason=%s", my_turn, SYSTEM2_MODEL, reason)
+                    await self.send_json({"type": "state", "state": "listening", "caption": f"模型请求失败 ({reason})"})
                 except Exception as e:
                     await self.send_json({"type": "state", "state": "listening", "caption": f"异常: {e}"})
                 # Seamlessly drain any speech the user recorded WHILE we were executing!
@@ -1170,6 +1236,7 @@ async def ws_skydive_native(ws: WebSocket):
         {
             "type": "ready",
             "session": sid,
+            "vlm_model": SYSTEM2_MODEL,
             "asr_model": "Edge SenseVoice-Small int8 + CAM++ Voiceprint" if CPU_GATEWAY_ONLY else (asr.backend_name if asr else "edge"),
             "local_tts": bool(tts and tts.local_available),
             "safety_mode": sess.safety_mode,

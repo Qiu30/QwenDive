@@ -18,7 +18,8 @@ def load_defaults() -> None:
                 k, v = line.split("=", 1)
                 k = k.strip()
                 v = v.strip().strip('"').strip("'")
-                if k and k not in os.environ:
+                # Gateway API keys must stay out of the client's subprocess environment.
+                if k in {"QWENDIVE_SERVER", "QWENDIVE_TOKEN", "QWENDIVE_MODELS_DIR"} and k not in os.environ:
                     os.environ[k] = v
         except (OSError, UnicodeError):
             continue
